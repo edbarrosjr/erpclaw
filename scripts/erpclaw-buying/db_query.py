@@ -37,6 +37,13 @@ try:
         get_under_construction_asset, resolve_cwip_account, record_cwip_accumulation,
         reverse_cwip_accumulations,
     )
+    from erpclaw_lib.br_withholding import (
+        is_br_withholding_configured, compute_br_retentions,
+        record_br_withholding_entries, setup_br_retentions,
+    )
+    from erpclaw_lib.nfse_import import (
+        parse_nfse_xml, to_invoice_fields, only_digits,
+    )
     from erpclaw_lib.response import ok, err, row_to_dict
     from erpclaw_lib.audit import audit
     from erpclaw_lib.custom_fields import store_from_arg, merge_into_response
@@ -2454,6 +2461,20 @@ def submit_purchase_invoice(conn, args):
     if not payable_acct:
         err("No payable account found for company")
 
+    # --- BR retenções na fonte (ADR-BR-001) ---
+    # When the company has BR-* withholding configured and this is an eligible
+    # service bill (not a return, not a CWIP capitalization), each retention
+    # CREDITs a "… a Recolher" liability account and REDUCES the Payables credit
+    # to the net actually paid to the supplier. Gated so companies with no BR
+    # config keep byte-for-byte the previous GL behaviour.
+    br_retentions = []
+    total_retention = Decimal("0")
+    if (not is_return and not cwip_asset_id
+            and is_br_withholding_configured(conn, company_id)):
+        br_retentions = compute_br_retentions(
+            conn, company_id, supplier_id, total_amount, posting_date)
+        total_retention = sum((r["amount"] for r in br_retentions), Decimal("0"))
+
     abs_grand_total = abs(grand_total)
     if is_return:
         # Debit note: DR payable (reverse the original CR)
@@ -2466,14 +2487,24 @@ def submit_purchase_invoice(conn, args):
             "fiscal_year": fiscal_year,
         })
     else:
+        net_payable = round_currency(grand_total - total_retention)
         gl_entries.append({
             "account_id": payable_acct,
             "debit": "0",
-            "credit": str(round_currency(grand_total)),
+            "credit": str(net_payable),
             "party_type": "supplier",
             "party_id": supplier_id,
             "fiscal_year": fiscal_year,
         })
+        # One CR leg per retention → total credits stay == grand_total, so the
+        # posting remains balanced through the 13-step GL validation.
+        for r in br_retentions:
+            gl_entries.append({
+                "account_id": r["account_id"],
+                "debit": "0",
+                "credit": str(round_currency(r["amount"])),
+                "fiscal_year": fiscal_year,
+            })
 
     # Insert GL entries
     gl_ids = []
@@ -2617,7 +2648,9 @@ def submit_purchase_invoice(conn, args):
     else:
         ple_against_type = "purchase_invoice"
         ple_against_id = args.purchase_invoice_id
-        ple_amount = str(round_currency(grand_total))
+        # Net of BR retentions: the supplier is only owed grand_total minus what
+        # was withheld at source (the retentions are owed to the government).
+        ple_amount = str(round_currency(grand_total - total_retention))
     ple_remark = f"{'Debit Note' if is_return else 'Purchase Invoice'} {naming}"
     ple_t = Table("payment_ledger_entry")
     q = (Q.into(ple_t)
@@ -2648,6 +2681,18 @@ def submit_purchase_invoice(conn, args):
                 )
         _update_po_invoice_status(conn, pi_dict["purchase_order_id"])
 
+    # Record BR withholding entries (fiscal trail for guias) and net the invoice
+    # outstanding to what the supplier is actually owed.
+    if br_retentions:
+        record_br_withholding_entries(
+            conn, br_retentions, supplier_id, voucher_type,
+            args.purchase_invoice_id, fiscal_year, total_amount)
+    if total_retention > 0:
+        conn.execute(
+            "UPDATE purchase_invoice SET outstanding_amount = ? WHERE id = ?",
+            (str(round_currency(grand_total - total_retention)),
+             args.purchase_invoice_id))
+
     # Update invoice status
     q = (Q.update(pi_t)
          .set(pi_t.status, ValueWrapper("submitted"))
@@ -2673,6 +2718,13 @@ def submit_purchase_invoice(conn, args):
     if cwip_accum_id:
         resp["cwip_asset_id"] = cwip_asset_id
         resp["cwip_accumulation_id"] = cwip_accum_id
+    if total_retention > 0:
+        resp["br_retentions"] = [
+            {"code": r["code"], "account_id": r["account_id"],
+             "rate": r["rate"], "amount": str(round_currency(r["amount"]))}
+            for r in br_retentions]
+        resp["total_retention"] = str(round_currency(total_retention))
+        resp["net_payable"] = str(round_currency(grand_total - total_retention))
     ok(resp)
 
 
@@ -4324,6 +4376,144 @@ def set_item_purchase_uom(conn, args):
 # Action dispatch
 # ---------------------------------------------------------------------------
 
+
+def import_nfse_action(conn, args):
+    """Import a Brazilian NFS-e (service invoice) XML into a draft purchase_invoice.
+
+    Parses the NFS-e (ABRASF or padrão nacional), resolves the provider by CNPJ
+    (or explicit --supplier-id), and creates a DRAFT service bill with one line at
+    the service value. Fiscal metadata (número, código de verificação, código de
+    serviço LC116, município) is stored as custom fields on the invoice. The bill
+    is left in draft — submit-purchase-invoice is what applies the retentions
+    (ADR-BR-001). Requires --item-id (the service item/expense to bill against).
+    """
+    xml_path = getattr(args, "xml_path", None)
+    if not xml_path:
+        err("--xml-path is required")
+    company_id = getattr(args, "company_id", None)
+    if not company_id:
+        err("--company-id is required")
+    item_id = getattr(args, "item_id", None)
+    if not item_id:
+        err("--item-id is required (the service item/expense to bill against)")
+
+    try:
+        with open(os.path.expanduser(xml_path), "r", encoding="utf-8") as fh:
+            xml_text = fh.read()
+    except OSError as e:
+        err(f"Cannot read --xml-path: {e}")
+
+    try:
+        data = parse_nfse_xml(xml_text)
+    except ValueError as e:
+        err(str(e))
+    fields = to_invoice_fields(data)
+
+    # Resolve supplier: explicit id wins; else match by CNPJ against supplier.tax_id.
+    sup_t = Table("supplier")
+    supplier_id = getattr(args, "supplier_id", None)
+    if supplier_id:
+        row = conn.execute(
+            "SELECT id FROM supplier WHERE id = ?", (supplier_id,)).fetchone()
+        if not row:
+            err(f"Supplier {supplier_id} not found")
+    else:
+        cnpj = fields["supplier_cnpj"]
+        if not cnpj:
+            err("NFS-e has no provider CNPJ and no --supplier-id was given")
+        # Digit-normalized match so formatted tax_ids ("12.345.678/0001-90") match.
+        cand = conn.execute(
+            "SELECT id, tax_id FROM supplier WHERE company_id = ?",
+            (company_id,)).fetchall()
+        supplier_id = next(
+            (r["id"] for r in cand if only_digits(r["tax_id"]) == cnpj), None)
+        if not supplier_id:
+            err(f"No supplier with CNPJ {cnpj} for this company. "
+                f"Create the supplier first (add-supplier --tax-id {cnpj}) "
+                f"or pass --supplier-id.")
+
+    rate = to_decimal(fields["rate"])
+    if rate <= 0:
+        err("NFS-e service value must be > 0")
+    posting_date = data.get("data_emissao") or _today()
+    # Normalize an ISO datetime ("2026-06-20T10:00:00") down to a date.
+    posting_date = str(posting_date)[:10]
+
+    pi_id = str(uuid.uuid4())
+    amount = round_currency(rate)
+    conn.execute(
+        "INSERT INTO purchase_invoice "
+        "(id, supplier_id, posting_date, total_amount, tax_amount, grand_total, "
+        " outstanding_amount, status, update_stock, company_id) "
+        "VALUES (?, ?, ?, ?, '0', ?, ?, 'draft', 0, ?)",
+        (pi_id, supplier_id, posting_date, str(amount), str(amount),
+         str(amount), company_id))
+    conn.execute(
+        "INSERT INTO purchase_invoice_item "
+        "(id, purchase_invoice_id, item_id, quantity, uom, rate, amount) "
+        "VALUES (?, ?, ?, '1', 'Serv', ?, ?)",
+        (str(uuid.uuid4()), pi_id, item_id, str(round_currency(rate)), str(amount)))
+
+    # Fiscal metadata as custom fields on the invoice (no schema change).
+    for fname, fval in fields["fiscal_meta"].items():
+        if fval:
+            conn.execute(
+                "INSERT OR REPLACE INTO custom_field_value "
+                "(table_name, doc_id, field_name, value) "
+                "VALUES ('purchase_invoice', ?, ?, ?)", (pi_id, fname, str(fval)))
+
+    audit(conn, "erpclaw-buying", "import-nfse", "purchase_invoice", pi_id,
+          new_values={"numero_nfse": data.get("numero"),
+                      "supplier_id": supplier_id, "grand_total": str(amount)})
+    conn.commit()
+    ok({"purchase_invoice_id": pi_id, "supplier_id": supplier_id,
+        "numero_nfse": data.get("numero"),
+        "valor_servicos": str(amount),
+        "iss_retido_no_xml": data["valores"]["iss_retido"],
+        "fiscal_meta": fields["fiscal_meta"],
+        "invoice_status": "draft",
+        "note": "Draft created. Run submit-purchase-invoice to post GL and apply "
+                "BR retentions (if configured via setup-br-retentions)."})
+
+
+def setup_br_retentions_action(conn, args):
+    """Configure Brazilian service retentions (ISS/IRRF/CSRF/INSS) for a company.
+
+    The 'region-br' bootstrap: idempotently creates the retention categories,
+    their "… a Recolher" liability accounts, and the current rate groups. After
+    this, submit-purchase-invoice automatically nets service bills for the
+    configured retentions. See docs/adr/ADR-BR-001-nfse-retencoes.md.
+    """
+    company_id = getattr(args, "company_id", None)
+    if not company_id:
+        err("--company-id is required")
+
+    codes = None
+    if getattr(args, "codes", None):
+        codes = tuple(c.strip() for c in args.codes.split(",") if c.strip())
+
+    rates = None
+    if getattr(args, "rates", None):
+        try:
+            rates = json.loads(args.rates)
+        except (ValueError, TypeError) as e:
+            err(f"--rates must be a JSON object {{code: rate}}: {e}")
+
+    try:
+        if codes:
+            results = setup_br_retentions(conn, company_id, codes=codes, rates=rates)
+        else:
+            results = setup_br_retentions(conn, company_id, rates=rates)
+    except ValueError as e:
+        err(str(e))
+
+    audit(conn, "erpclaw-buying", "setup-br-retentions", "company", company_id,
+          new_values={"retentions": [r["code"] for r in results]})
+    conn.commit()
+    ok({"company_id": company_id, "retentions": results,
+        "created": sum(1 for r in results if r.get("created"))})
+
+
 ACTIONS = {
     "add-supplier": add_supplier,
     "update-supplier": update_supplier,
@@ -4362,6 +4552,8 @@ ACTIONS = {
     "import-suppliers": import_suppliers,
     "update-receipt-tolerance": update_receipt_tolerance,
     "update-three-way-match-policy": update_three_way_match_policy,
+    "setup-br-retentions": setup_br_retentions_action,
+    "import-nfse": import_nfse_action,
     "add-blanket-po": add_blanket_po,
     "submit-blanket-po": submit_blanket_po,
     "get-blanket-po": get_blanket_po,
@@ -4440,6 +4632,13 @@ def main():
     # GRN tolerance & 3-way match policy
     parser.add_argument("--tolerance-pct")
     parser.add_argument("--policy")
+
+    # BR service retentions (setup-br-retentions)
+    parser.add_argument("--codes", help="Comma-separated BR-* retention codes")
+    parser.add_argument("--rates", help="JSON object {code: rate_pct}")
+
+    # NFS-e import (import-nfse)
+    parser.add_argument("--xml-path", help="Path to an NFS-e XML file")
 
     # Blanket order fields
     parser.add_argument("--blanket-order-id")
