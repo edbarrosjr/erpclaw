@@ -153,3 +153,93 @@ retenção, deixando as contas "… a Recolher" órfãs — corrigir antes de pr
 
 **Guardas ativas** (pós-auditoria): retenção só em serviço (não em mercadoria);
 recusa de `net < 0`; reconciliação do líquido calculado × `ValorLiquidoNfse` da nota.
+
+## 6. Casos de uso operacionais (a sequência no tempo)
+
+Diferente da matriz fiscal (item 2, que é o lançamento único da nota), aqui está a
+**sequência de lançamentos** conforme o processo de negócio acontece.
+
+### UC-1 — Adiantamento integral ao prestador **antes** da emissão da NF
+
+Você paga 100% adiantado; o prestador só emite a NFS-e depois de executar o serviço.
+
+**T0 · Adiantamento (100%, sem NF ainda)** — `add-payment` (payment_type=`pay`,
+party=prestador, paid_from=Banco, paid_to=Fornecedores) → `submit-payment`. Como não
+há fatura para alocar e a empresa tem `advance_to_supplier_account_id` configurada, a
+parte não-alocada é roteada para a conta de adiantamento (asset):
+
+| Conta | Débito | Crédito |
+|---|---|---|
+| **Adiantamento a Fornecedores** *(asset, party=prestador)* | 10.000,00 | |
+| Banco | | 10.000,00 |
+
+→ fica como adiantamento em aberto (`list-open-advances`).
+
+**T1 · Prestador emite a NF e envia** — `import-nfse`/`create-purchase-invoice` →
+`submit-purchase-invoice`:
+
+| Conta | Débito | Crédito |
+|---|---|---|
+| Despesa de Serviço | 10.000,00 | |
+| Fornecedores *(líquido)* | | 8.885,00 |
+| ISS / IRRF / CSRF a Recolher | | 1.115,00 |
+
+**T2 · Alocação do adiantamento à NF** — `apply-advance-to-invoice` (=`allocate-payment`):
+
+| Conta | Débito | Crédito |
+|---|---|---|
+| Fornecedores | 8.885,00 | |
+| Adiantamento a Fornecedores | | 8.885,00 |
+
+→ zera o passivo do fornecedor.
+
+> ⚠️ **A sobra de R$ 1.115 (nuance fiscal importante).** Você adiantou 10.000, mas a NF
+> líquida é 8.885 — **sobra 1.115 de adiantamento** (o valor das retenções que você
+> pagou a mais ao prestador). Fiscalmente, IRRF/CSRF são devidos **no pagamento OU no
+> crédito, o que ocorrer primeiro** — como o pagamento (T0) veio antes da NF, o correto
+> seria **reter já no adiantamento**:
+>
+> | Conta | Débito | Crédito |
+> |---|---|---|
+> | Adiantamento a Fornecedores | 10.000,00 | |
+> | Banco | | 8.885,00 |
+> | ISS / IRRF / CSRF a Recolher | | 1.115,00 |
+>
+> e então a NF (T1) creditaria Fornecedores pelo **bruto** (10.000), casando 1:1 com o
+> adiantamento em T2, sem sobra. O ERPClaw hoje **só retém no submit da NF**, não no
+> adiantamento → UC-1 com retenção não fecha sozinho (a sobra vira devolução do
+> prestador, crédito para o próximo serviço, ou um problema de competência da retenção).
+> **Backlog:** hook de retenção no adiantamento a prestador de serviço.
+
+### UC-2 — NF de serviço paga em 30 dias, com **rateio por centro de custo** ✅
+
+Reconhecimento hoje, pagamento em D+30, despesa dividida entre departamentos.
+*(Reproduzido ao vivo — os números abaixo saíram do próprio motor.)*
+
+**T0 (dia 0) · Recebimento da NF com rateio** — `create-purchase-invoice` com **uma
+linha por centro de custo** (60% Marketing, 40% TI), `--due-date` = D+30 →
+`submit-purchase-invoice`:
+
+| Conta | Débito | Crédito | Centro de Custo |
+|---|---|---|---|
+| Despesa de Serviço | 6.000,00 | | **Marketing** |
+| Despesa de Serviço | 4.000,00 | | **TI** |
+| Fornecedores *(líquido)* | | 8.885,00 | — |
+| ISS a Recolher | | 500,00 | — |
+| IRRF a Recolher | | 150,00 | — |
+| PIS/COFINS/CSLL a Recolher | | 465,00 | — |
+
+O rateio é **uma perna de despesa por centro de custo** — e o passo 6 do GL *exige*
+cost center em conta de resultado, então o rateio não é opcional, é validado. As pernas
+de passivo (Fornecedores + retenções) **não** levam centro de custo (são de balanço).
+O `due_date` = D+30 alimenta o AP aging / `check-overdue`.
+
+**T1 (dia 30) · Pagamento** — `add-payment` + `submit-payment` (alocado à NF):
+
+| Conta | Débito | Crédito |
+|---|---|---|
+| Fornecedores | 8.885,00 | |
+| Banco | | 8.885,00 |
+
+As guias (ISS/IRRF/CSRF) são recolhidas nas datas próprias (item 3, Caso 9),
+debitando cada "… a Recolher" contra o Banco.
