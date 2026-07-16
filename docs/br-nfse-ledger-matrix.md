@@ -234,6 +234,16 @@ cost center em conta de resultado, então o rateio não é opcional, é validado
 de passivo (Fornecedores + retenções) **não** levam centro de custo (são de balanço).
 O `due_date` = D+30 alimenta o AP aging / `check-overdue`.
 
+> **E o imposto, não é rateado também?** Não — e está correto. Rateio é alocação de
+> **custo** (P&L); a retenção é **passivo** (repasse ao fisco), não custo. O departamento
+> consumiu R$ 10.000 de serviço independentemente de para quem o dinheiro vai — por isso
+> a despesa é rateada pelo **bruto** (6.000 + 4.000) e a retenção só divide o *pagamento*
+> (8.885 prestador + 1.115 governo). Ratear a retenção reduziria a despesa por CC e
+> **subestimaria** o custo do departamento. Imposto só entra no rateio quando ele **é**
+> custo — ISS "por dentro" não-retido (já embutido nos 10.000) ou imposto não-recuperável;
+> imposto recuperável vira ativo. Para *visibilidade* da retenção por CC, use análise
+> dimensional (derivada do rateio da despesa), não um lançamento dividido.
+
 **T1 (dia 30) · Pagamento** — `add-payment` + `submit-payment` (alocado à NF):
 
 | Conta | Débito | Crédito |
