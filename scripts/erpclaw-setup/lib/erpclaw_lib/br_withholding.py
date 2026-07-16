@@ -89,12 +89,17 @@ def _current_group(conn, category_id, posting_date):
     ).fetchone()
 
 
-def compute_br_retentions(conn, company_id, supplier_id, base_amount, posting_date):
+def compute_br_retentions(conn, company_id, supplier_id, base_amount, posting_date,
+                          iss_retido=None):
     """Compute the BR retentions applicable to a service invoice.
 
     Args:
         base_amount: the service value the retentions apply on (pre-"add" taxes),
             as Decimal or str. Negative values are treated by absolute value.
+        iss_retido: per-nota ISS-withheld flag. ISS retido is a MUNICIPAL, per-invoice
+            decision, not a company-wide setting — so BR-ISS is only applied when this
+            is not explicitly False. None (unknown, e.g. a hand-built bill) keeps the
+            configured behaviour; False (an NFS-e marked não-retido) skips BR-ISS.
 
     Returns:
         list of dicts, one per applicable retention:
@@ -119,6 +124,10 @@ def compute_br_retentions(conn, company_id, supplier_id, base_amount, posting_da
         code = cat["category_code"]
         # Simples Nacional: federal retentions are waived.
         if is_simples and code in _FEDERAL_CODES:
+            continue
+        # ISS retido is a per-nota municipal decision: skip BR-ISS when the invoice
+        # is explicitly marked não-retido (iss_retido is False).
+        if code == "BR-ISS" and iss_retido is False:
             continue
 
         grp = _current_group(conn, cat["id"], posting_date)
@@ -213,6 +222,11 @@ def setup_br_retentions(conn, company_id, codes=DEFAULT_SETUP_CODES,
             raise ValueError(f"Unknown BR retention code: {code}")
         label, default_rate, acct_name, threshold = BR_RETENTIONS[code]
         rate = str(rates.get(code, default_rate))
+        # Guard against a mistyped rate that would over-withhold (a 60% "ISS" etc.).
+        rate_dec = to_decimal(rate)
+        if rate_dec < 0 or rate_dec > 100:
+            raise ValueError(
+                f"Retention rate for {code} must be between 0 and 100, got {rate}")
 
         existing = conn.execute(
             "SELECT id FROM tax_withholding_category "

@@ -2263,6 +2263,38 @@ def _validate_three_way_match(conn, purchase_invoice_id, items, company_id):
 
 
 # ---------------------------------------------------------------------------
+# BR retention hardening helpers (ADR-BR-001)
+# ---------------------------------------------------------------------------
+
+def _read_cf(conn, table_name, doc_id, field_name):
+    """Read one custom_field_value, or None. Tolerant of a missing EAV table."""
+    try:
+        row = conn.execute(
+            "SELECT value FROM custom_field_value "
+            "WHERE table_name = ? AND doc_id = ? AND field_name = ?",
+            (table_name, doc_id, field_name)).fetchone()
+    except Exception:
+        return None
+    return row["value"] if row else None
+
+
+def _invoice_is_service(conn, invoice_id):
+    """True iff EVERY line item is a non-stock (service) item.
+
+    BR service retentions must never touch goods purchases (stock items / GRN
+    bills). A bill with no resolvable items, or any stock/unresolved item, is
+    treated as non-service so retentions are skipped — never withhold on goods.
+    """
+    rows = conn.execute(
+        "SELECT i.is_stock_item AS is_stock FROM purchase_invoice_item pii "
+        "LEFT JOIN item i ON i.id = pii.item_id "
+        "WHERE pii.purchase_invoice_id = ?", (invoice_id,)).fetchall()
+    if not rows:
+        return False
+    return all(r["is_stock"] == 0 for r in rows)
+
+
+# ---------------------------------------------------------------------------
 # 29. submit-purchase-invoice
 # ---------------------------------------------------------------------------
 
@@ -2470,10 +2502,23 @@ def submit_purchase_invoice(conn, args):
     br_retentions = []
     total_retention = Decimal("0")
     if (not is_return and not cwip_asset_id
-            and is_br_withholding_configured(conn, company_id)):
+            and is_br_withholding_configured(conn, company_id)
+            and _invoice_is_service(conn, args.purchase_invoice_id)):
+        # Respect the per-nota ISS-retido flag persisted at import (if any):
+        # None (hand-built bill) keeps configured behaviour; "0"/false skips BR-ISS.
+        iss_raw = _read_cf(conn, "purchase_invoice", args.purchase_invoice_id, "iss_retido")
+        iss_retido = None
+        if iss_raw is not None:
+            iss_retido = str(iss_raw).strip().lower() in ("1", "true", "sim", "yes")
         br_retentions = compute_br_retentions(
-            conn, company_id, supplier_id, total_amount, posting_date)
+            conn, company_id, supplier_id, total_amount, posting_date,
+            iss_retido=iss_retido)
         total_retention = sum((r["amount"] for r in br_retentions), Decimal("0"))
+        # Guard: retentions can never exceed the invoice total (would invert the AP
+        # payable leg into a debit and write a negative outstanding/PLE).
+        if total_retention > grand_total:
+            err(f"BR retentions ({total_retention}) exceed invoice grand_total "
+                f"({grand_total}) — check retention rates via setup-br-retentions")
 
     abs_grand_total = abs(grand_total)
     if is_return:
@@ -2724,7 +2769,21 @@ def submit_purchase_invoice(conn, args):
              "rate": r["rate"], "amount": str(round_currency(r["amount"]))}
             for r in br_retentions]
         resp["total_retention"] = str(round_currency(total_retention))
-        resp["net_payable"] = str(round_currency(grand_total - total_retention))
+        net = round_currency(grand_total - total_retention)
+        resp["net_payable"] = str(net)
+        # Reconcile our computed net against the NFS-e's own declared net (stored at
+        # import), surfacing a mismatch instead of trusting our config blindly.
+        vliq_raw = _read_cf(conn, "purchase_invoice", args.purchase_invoice_id,
+                            "valor_liquido_nfse")
+        if vliq_raw:
+            try:
+                vliq = round_currency(to_decimal(vliq_raw))
+                if abs(net - vliq) > Decimal("0.01"):
+                    resp["reconciliation_warning"] = (
+                        f"Computed net payable {net} differs from the NFS-e declared "
+                        f"ValorLiquidoNfse {vliq} (diff {round_currency(net - vliq)})")
+            except (InvalidOperation, ValueError):
+                pass
     ok(resp)
 
 
@@ -2830,6 +2889,12 @@ def cancel_purchase_invoice(conn, args):
          .where(ple_t.voucher_type == ValueWrapper("purchase_invoice"))
          .where(ple_t.voucher_id == P()))
     conn.execute(q.get_sql(), (args.purchase_invoice_id,))
+
+    # Remove BR withholding entries recorded at submit (ADR-BR-001): a cancelled
+    # invoice must not linger in fiscal / guia (EFD-Reinf) reports.
+    conn.execute(
+        "DELETE FROM tax_withholding_entry WHERE withholding_voucher_id = ?",
+        (args.purchase_invoice_id,))
 
     # Reverse PO invoiced_qty if linked
     if pi_dict.get("purchase_order_id"):
@@ -4461,6 +4526,22 @@ def import_nfse_action(conn, args):
                 "INSERT OR REPLACE INTO custom_field_value "
                 "(table_name, doc_id, field_name, value) "
                 "VALUES ('purchase_invoice', ?, ?, ?)", (pi_id, fname, str(fval)))
+
+    # Per-nota ISS-retido flag (always stored, incl. "0") so submit can respect the
+    # municipal decision instead of blindly applying BR-ISS; plus the declared net
+    # for the reconciliation cross-check at submit.
+    conn.execute(
+        "INSERT OR REPLACE INTO custom_field_value "
+        "(table_name, doc_id, field_name, value) "
+        "VALUES ('purchase_invoice', ?, 'iss_retido', ?)",
+        (pi_id, "1" if data["valores"]["iss_retido"] else "0"))
+    vliq = data["valores"].get("valor_liquido")
+    if vliq is not None:
+        conn.execute(
+            "INSERT OR REPLACE INTO custom_field_value "
+            "(table_name, doc_id, field_name, value) "
+            "VALUES ('purchase_invoice', ?, 'valor_liquido_nfse', ?)",
+            (pi_id, str(vliq)))
 
     audit(conn, "erpclaw-buying", "import-nfse", "purchase_invoice", pi_id,
           new_values={"numero_nfse": data.get("numero"),

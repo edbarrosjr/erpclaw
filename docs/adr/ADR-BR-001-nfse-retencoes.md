@@ -115,6 +115,34 @@ contábil independe do layout municipal.
   modelado como retenção.
 - Não emite guias nem transmite ao fisco; apenas provisiona o passivo e deixa a trilha.
 
+## Hardening pós-auditoria (revisão)
+
+Uma auditoria adversarial (40 hipóteses → 28 confirmadas) apontou que quase todos os
+defeitos produziam lançamentos *balanceados e válidos, porém errados* — nenhuma
+invariante do GL os pegava. Guardas implementadas (com teste em
+`test_br_withholding_hardening.py`):
+
+- **Elegibilidade serviço-vs-produto:** o hook só retém quando **todos** os itens da
+  fatura são não-estocáveis (serviço). Compras de mercadoria / ligadas a GRN nunca
+  sofrem retenção.
+- **`iss_retido` por nota:** o `import-nfse` persiste o flag do XML; o submit pula
+  BR-ISS quando a nota é *não-retido*. Faturas montadas à mão (sem o flag) mantêm o
+  comportamento configurado.
+- **Recusa de net negativo:** se `total_retention > grand_total` (alíquotas somando
+  >100%), o submit falha antes de postar; `setup-br-retentions` também rejeita
+  alíquota fora de [0, 100].
+- **Limpeza no cancelamento:** `cancel-purchase-invoice` remove os
+  `tax_withholding_entry` do voucher (sem guia fantasma em EFD-Reinf).
+- **Reconciliação contra a fonte:** o submit compara o líquido calculado com o
+  `ValorLiquidoNfse` declarado na nota e devolve `reconciliation_warning` na
+  divergência — controle contra alíquota alucinada.
+
+**Ainda em aberto (backlog, exige regra fiscal do contador):** nota de débito contra
+fatura netada super-reverte o Payables; dimensões (município) nas pernas de retenção;
+detecção de Simples por variação de grafia e leitura do flag Optante no XML; CPF /
+pessoa física com alíquotas de PJ; limite cumulativo mensal; NFS-e em lote;
+idempotência do `import-nfse` por número/código.
+
 ## Alternativas consideradas
 
 - **Modelo B (bruto no payable, retenção no pagamento):** creditar Payables pelo
